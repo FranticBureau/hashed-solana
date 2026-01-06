@@ -1,6 +1,6 @@
 # Provably Fair Randomness System
 
-This repository contains the source code for a **provably fair randomness system** built on Solana blockchain fo Hashed Project. The system uses on-chain randomness generation combined with cryptographic commitments to ensure transparency and verifiability.
+This repository contains the source code for a **provably fair randomness system** built for Hashed on Solana blockchain. The system uses on-chain randomness generation combined with cryptographic commitments to ensure transparency and verifiability.
 
 ## Overview
 
@@ -71,72 +71,184 @@ The system uses a **Solana program** (Anchor-based) that:
 - Stores the `hashedServerSeed` (commitment) in program logs
 - Returns the random values
 
-**Program ID**: Set via `RANDOM_PROGRAM_ID` environment variable
+**Program ID**: The Solana program ID is configured in the system. All transactions are publicly visible on Solana blockchain.
 
-### Usage Examples
+### Where Randomness is Used
 
-#### Node Building
+The provably fair system is used for:
 
-When a user builds a node:
-1. User provides a `clientSeed` (UUID)
-2. Backend calls the randomness program with `numAttributes = 4`
-3. Program generates 4 random values (1-100) for:
-   - Hashrate range
-   - Skill type (if applicable)
-   - Skill power (if applicable)
-   - Additional attributes
-4. Values are mapped to node properties (hashrate, skills, etc.)
-5. The `hashedServerSeed` is stored for later verification
+- **Node Building**: Random hashrate, skill types, and skill power
+- **Event Generation**: Random event types, power, datacenter selection, and timing
+- **Skill Rerolls**: Random new skill selection when using Flux Rescript items
+- **Skill Expansion**: Random success chance and skill selection when using Flux Expander items
 
-#### Event Generation
-
-For datacenter events:
-1. Backend calls the randomness program with `numAttributes = 6`
-2. Values are mapped to:
-   - Event type (boost, blackout, breach, siphon)
-   - Event power (0.0-1.0)
-   - Datacenter selection (0-3)
-   - Event duration (30-75 minutes)
-   - Next event timing (20-35 minutes)
-   - Second datacenter (for breach events)
-
-#### Skill Rerolls (Flux Rescript)
-
-When using a Flux Rescript item:
-1. User provides a `clientSeed`
-2. Backend includes the randomness instruction in the same transaction
-3. Program generates random values for the new skill
-4. The commitment is stored in the transaction logs
+All random values are generated on-chain and can be independently verified by anyone.
 
 ## Verification
 
-### Manual Verification
+You can verify any random result by fetching the transaction from Solana and recomputing the values. Here's a complete example you can run:
 
-To verify a random result:
+### Example: Verify Random Values from Transaction
 
-1. **Get the transaction signature** from the game logs or database
-2. **Fetch the transaction** from Solana:
-   ```typescript
-   const tx = await connection.getParsedTransaction(txSignature, {
-     commitment: 'confirmed',
-     maxSupportedTransactionVersion: 0,
-   });
-   ```
-3. **Extract values from logs**:
-   - `clientSeed`: From log `"Program log: client_seed: ..."`
-   - `numAttributes`: From log `"Program log: num_values: ..."`
-   - `hashedServerSeed`: From log `"Program log: server_seed_hash: ..."`
-4. **Derive random values** using the algorithm in `deriveValues` function
-5. **Verify commitment** matches the stored `hashedServerSeed`
+```typescript
+import { Connection, PublicKey } from '@solana/web3.js';
+import * as crypto from 'crypto';
+import bs58 from 'bs58';
 
-### Automated Verification
+/**
+ * Verify random values from a Solana transaction
+ * @param txSignature Transaction signature to verify
+ * @param rpcUrl Solana RPC endpoint (e.g., 'https://api.mainnet-beta.solana.com')
+ * @returns Verified random values and commitment status
+ */
+async function verifyRandomValues(
+  txSignature: string,
+  rpcUrl: string = 'https://api.mainnet-beta.solana.com'
+) {
+  const connection = new Connection(rpcUrl, 'confirmed');
 
-The backend provides a verification endpoint that:
-- Takes a transaction signature
-- Fetches the transaction from Solana
-- Derives the random values
-- Verifies the commitment
-- Returns the values and verification status
+  // 1. Fetch transaction from Solana
+  const tx = await connection.getParsedTransaction(txSignature, {
+    commitment: 'confirmed',
+    maxSupportedTransactionVersion: 0,
+  });
+
+  if (!tx || !tx.meta || !tx.blockTime) {
+    throw new Error('Transaction not found or invalid');
+  }
+
+  // 2. Extract values from transaction logs
+  const logs = tx.meta.logMessages ?? [];
+  let clientSeed: string | null = null;
+  let numAttributes: number | null = null;
+  let storedCommitment: string | null = null;
+
+  for (const log of logs) {
+    if (log.startsWith('Program log: client_seed: ')) {
+      clientSeed = log.split('client_seed: ')[1];
+    } else if (log.startsWith('Program log: num_values: ')) {
+      numAttributes = parseInt(log.split('num_values: ')[1], 10);
+    } else if (log.startsWith('Program log: server_seed_hash: ')) {
+      storedCommitment = log.split('server_seed_hash: ')[1];
+    }
+  }
+
+  if (!clientSeed || numAttributes === null || !storedCommitment) {
+    throw new Error('Could not extract required values from transaction logs');
+  }
+
+  // 3. Get blockchain data
+  const slot = tx.slot || 0;
+  const unixTimestamp = tx.blockTime;
+
+  // Find the signer (first account in the random program instruction)
+  const allSigners: PublicKey[] = [];
+  for (const acc of tx.transaction.message.accountKeys) {
+    if ('signer' in acc && acc.signer) {
+      allSigners.push(new PublicKey(acc.pubkey));
+    }
+  }
+  const userKey = allSigners[0]; // First signer is typically the user
+
+  // 4. Derive random values using the same algorithm
+  const buffers: Buffer[] = [];
+
+  // timestamp (i64 little-endian)
+  const tsBuf = Buffer.alloc(8);
+  tsBuf.writeBigInt64LE(BigInt(unixTimestamp));
+  buffers.push(tsBuf);
+
+  // slot (u64 little-endian)
+  const slotBuf = Buffer.alloc(8);
+  slotBuf.writeBigUInt64LE(BigInt(slot));
+  buffers.push(slotBuf);
+
+  // userKey (32 bytes)
+  buffers.push(userKey.toBuffer());
+
+  // clientSeed (UTF-8 bytes)
+  buffers.push(Buffer.from(clientSeed, 'utf8'));
+
+  // numAttributes (u8)
+  buffers.push(Buffer.from([numAttributes]));
+
+  // Compute base seed
+  const hashInput = Buffer.concat(buffers);
+  const seed = crypto.createHash('sha256').update(hashInput).digest();
+
+  // Generate values (1–100)
+  const values: number[] = [];
+  for (let i = 0; i < numAttributes; i++) {
+    const idxBuf = Buffer.alloc(4);
+    idxBuf.writeUInt32LE(i);
+
+    const attrHash = crypto
+      .createHash('sha256')
+      .update(Buffer.concat([seed, idxBuf]))
+      .digest();
+
+    values.push((attrHash[0] % 100) + 1);
+  }
+
+  // 5. Recompute commitment
+  const commitInput = Buffer.concat([
+    Buffer.from(values),
+    Buffer.from([numAttributes]),
+  ]);
+
+  const commitmentBytes = crypto
+    .createHash('sha256')
+    .update(commitInput)
+    .digest();
+
+  const computedCommitment = bs58.encode(commitmentBytes);
+  const verified = computedCommitment === storedCommitment;
+
+  return {
+    values,                    // Random values (1-100) for each attribute
+    verified,                  // true if commitment matches
+    computedCommitment,        // Commitment we computed
+    storedCommitment,          // Commitment from transaction logs
+    clientSeed,                // Client seed used
+    numAttributes,             // Number of random values
+    slot,                      // Solana slot
+    unixTimestamp,             // Block timestamp
+    userKey: userKey.toBase58(), // User's public key
+  };
+}
+
+// Usage example:
+// const result = await verifyRandomValues('YOUR_TRANSACTION_SIGNATURE');
+// console.log('Random values:', result.values);
+// console.log('Verified:', result.verified);
+```
+
+### How to Use
+
+1. **Get a transaction signature** from any game action (node build, skill reroll, etc.)
+2. **Run the verification function** with the transaction signature
+3. **Check the `verified` field** - if `true`, the randomness is provably fair
+4. **Use the `values` array** to see the actual random values (1-100) that were generated
+
+### What Gets Verified
+
+- ✅ **Random values** are derived from immutable blockchain data
+- ✅ **Commitment** matches the stored hash, proving the server couldn't manipulate results
+- ✅ **Transparency** - anyone can verify any transaction independently
+
+### Required Dependencies
+
+To run the verification example, install:
+
+```bash
+npm install @solana/web3.js bs58
+```
+
+Or with yarn:
+
+```bash
+yarn add @solana/web3.js bs58
+```
 
 ## Security Properties
 
